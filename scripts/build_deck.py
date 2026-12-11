@@ -764,6 +764,28 @@ class DeckBuilder:
                 px = list(starter_pic.image.size)
                 w_in = (starter_pic.width or 0) / dk.EMU_IN
                 h_in = (starter_pic.height or 0) / dk.EMU_IN
+                # keep the preserved picture above the caption and the bottom-line
+                # band; shrink it proportionally if it used the full content area
+                top_in = (starter_pic.top or 0) / dk.EMU_IN
+                limit_bottom = (content_box[1] + content_box[3]
+                                - (0.75 if cap_text else 0.08))
+                if px and px[1] and top_in + h_in > limit_bottom:
+                    new_h = max(0.6, limit_bottom - top_in)
+                    new_w = new_h * px[0] / px[1]
+                    if new_w > content_box[2]:
+                        new_w = content_box[2]
+                        new_h = new_w * px[1] / px[0]
+                    new_left = content_box[0] + (content_box[2] - new_w) / 2.0
+                    starter_pic.left = Inches(new_left)
+                    starter_pic.top = Inches(top_in)
+                    starter_pic.width = Inches(new_w)
+                    starter_pic.height = Inches(new_h)
+                    w_in, h_in = new_w, new_h
+                    self.log["decisions"].append(
+                        {"slide": slide_index,
+                         "decision": "starter_picture_shrunk_for_takeaway_band",
+                         "display_in": [round(new_left, 3), round(top_in, 3),
+                                        round(new_w, 3), round(new_h, 3)]})
                 dpi = (px[0] / w_in) if w_in else None
                 fig_rec = {"path": str(path), "original": str(path),
                            "method": "starter_existing_picture", "px": px,
