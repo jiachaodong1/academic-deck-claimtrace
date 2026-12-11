@@ -509,29 +509,56 @@ def main():
         result["limitations"].append("no source index: evidence locators unverified")
     contract = ((inputs.get("case_json") or {}).get("output_contract")
                 or constraints.get("output_contract"))
+    exceptions = []
+    if template_synthesized:
+        exceptions.append({"kind": "template_synthesized",
+                           "detail": "no .pptx template was supplied"})
+    if render.get("status") == "degraded":
+        exceptions.append({"kind": "export_degraded",
+                           "detail": "LibreOffice/Impress unavailable; approximate "
+                                     "pymupdf fallback PDF/PNG produced"})
+    if render.get("status") == "failed":
+        exceptions.append({"kind": "export_failed",
+                           "detail": "PPTX kept; PDF export not verified"})
+    for sub in render.get("substitutions") or []:
+        exceptions.append({"kind": "font_substitution",
+                           "detail": f"{sub.get('role')}: {sub.get('family')}"})
+    if not evidence.get("source_index_used"):
+        exceptions.append({"kind": "no_source_index",
+                           "detail": "evidence locators could not be verified"})
+    result["exceptions"] = exceptions
     if contract is not None:
         result["output_contract_source"] = contract
         if isinstance(contract, dict):
             for k, v in contract.items():
                 result.setdefault(k, v)
             result["contract_outputs"] = apply_contract_outputs(out, contract)
-            # allow the standard field names used by the fixed cases
-            low = {str(k).lower(): v for k, v in contract.items()}
-            if "editable_source" in low and "editable_source" not in result:
-                result["editable_source"] = str(out / "deck.pptx")
-            if "export_artifact" in low and "export_artifact" not in result:
-                result["export_artifact"] = str(out / "deck.pdf")
-            if "content_map" in low and "content_map" not in result:
-                result["content_map"] = str(out / "evidence_map.json")
-            if "compliance_checks" in low and "compliance_checks" not in result:
-                result["compliance_checks"] = str(out / "audit.json")
-        elif isinstance(contract, list):
+            requested = {str(k).lower() for k in contract.keys()}
+        else:
             # materialise every requested field name, even when this Skill has
             # no matching value: an explicit null is honest, a missing key is not.
             for k in contract:
                 if isinstance(k, str) and k not in result:
                     result[k] = None
             result["output_contract_fields"] = [k for k in contract if isinstance(k, str)]
+            requested = {str(k).lower() for k in contract if isinstance(k, str)}
+        # standard deliverable names used by the fixed cases
+        if "editable_source" in requested:
+            result["editable_source"] = str(out / "deck.pptx")
+        if "export_artifact" in requested:
+            result["export_artifact"] = str(out / "deck.pdf")
+        if "content_map" in requested:
+            result["content_map"] = str(out / "evidence_map.json")
+        if "compliance_checks" in requested:
+            result["compliance_checks"] = str(out / "audit.json")
+        if "exceptions" in requested:
+            result["exceptions"] = exceptions
+        if "notes" in requested:
+            result["notes"] = str(notes_path)
+        if "previews" in requested:
+            result["previews"] = str(render.get("previews_dir"))
+        if "versions" in requested:
+            result.setdefault("versions_path", "versions/index.json")
     dk.jdump(out / "result.json", result)
     if not args.no_version and deck_exists:
         sys.path.insert(0, str(HERE))
