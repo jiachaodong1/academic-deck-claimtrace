@@ -91,7 +91,7 @@ def pptx_expectations(pptx_path):
     prs = dk.Presentation(pptx_path)
     slides = []
     for idx, slide in enumerate(prs.slides, start=1):
-        texts, pics = [], []
+        texts, pics, text_boxes = [], [], []
         for shape in slide.shapes:
             if shape.is_placeholder:
                 try:
@@ -104,6 +104,17 @@ def pptx_expectations(pptx_path):
                 for p in shape.text_frame.paragraphs:
                     if p.text.strip():
                         texts.append(p.text.strip())
+                try:
+                    rect_in = [round((shape.left or 0) / dk.EMU_IN, 4),
+                               round((shape.top or 0) / dk.EMU_IN, 4),
+                               round((shape.width or 0) / dk.EMU_IN, 4),
+                               round((shape.height or 0) / dk.EMU_IN, 4)]
+                    if rect_in[2] > 0.05 and rect_in[3] > 0.05:
+                        text_boxes.append({"name": shape.name,
+                                           "text": shape.text_frame.text.strip(),
+                                           "rect_in": rect_in})
+                except Exception:
+                    pass
             if getattr(shape, "has_table", False):
                 for row in shape.table.rows:
                     for cell in row.cells:
@@ -111,10 +122,18 @@ def pptx_expectations(pptx_path):
                             texts.append(cell.text.strip())
             try:
                 if hasattr(shape, "image"):
-                    pics.append({"name": shape.name, "px": list(shape.image.size)})
+                    rect_in = [round((shape.left or 0) / dk.EMU_IN, 4),
+                               round((shape.top or 0) / dk.EMU_IN, 4),
+                               round((shape.width or 0) / dk.EMU_IN, 4),
+                               round((shape.height or 0) / dk.EMU_IN, 4)]
+                    pics.append({"name": shape.name, "px": list(shape.image.size),
+                                 "rect_in": rect_in,
+                                 "aspect": (round(shape.width / shape.height, 4)
+                                            if shape.height else None)})
             except Exception:
                 pass
         slides.append({"slide": idx, "texts": texts, "pictures": pics,
+                       "text_boxes": text_boxes,
                        "notes": slide.notes_slide.notes_text_frame.text
                        if slide.has_notes_slide else ""})
     return slides
@@ -133,6 +152,113 @@ def find_bbox(page, text):
         return rects[0] if rects else None
     except Exception:
         return None
+
+
+def page_char_map(page):
+    """Per-character (text, bbox) map of the rendered page (reading order)."""
+    chars, boxes = [], []
+    try:
+        data = page.get_text("rawdict")
+    except Exception:
+        return chars, boxes
+    for block in data.get("blocks", []):
+        if block.get("type", 0) != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                for ch in span.get("chars", []):
+                    c = ch.get("c") or ""
+                    bb = ch.get("bbox")
+                    if c and bb is not None:
+                        chars.append(c)
+                        boxes.append(bb)
+    return chars, boxes
+
+
+def norm_char_map(chars, boxes):
+    out, mb = [], []
+    for c, b in zip(chars, boxes):
+        if c.isspace():
+            continue
+        out.append(c.lower())
+        mb.append(b)
+    return "".join(out), mb
+
+
+def _bbox_of(norm_text, mb, i, n):
+    bs = mb[i:i + n]
+    return (min(b[0] for b in bs), min(b[1] for b in bs),
+            max(b[2] for b in bs), max(b[3] for b in bs))
+
+
+def substring_bbox(norm_text, mb, sub, target=None):
+    """Bbox of the occurrence of *sub* nearest to *target* (title text often
+    repeats the body sentence, so the first hit is not necessarily the shape)."""
+    hits, start = [], 0
+    while len(hits) < 64:
+        i = norm_text.find(sub, start)
+        if i < 0:
+            break
+        hits.append(i)
+        start = i + 1
+    if not hits:
+        return None
+    if target is None:
+        return _bbox_of(norm_text, mb, hits[0], len(sub))
+
+    def dist(i):
+        bb = _bbox_of(norm_text, mb, i, len(sub))
+        dx = max(target[0] - bb[0], bb[2] - target[2], 0.0)
+        dy = max(target[1] - bb[1], bb[3] - target[3], 0.0)
+        return dx * dx + dy * dy
+
+    i = min(hits, key=dist)
+    return _bbox_of(norm_text, mb, i, len(sub))
+
+
+def _fc_match(family):
+    import shutil as _sh
+    fc = _sh.which("fc-match")
+    if not fc or not family:
+        return {"requested": family, "fc_match": False}
+    r = dk.run([fc, "-f", "%{family}|%{file}", family], timeout=20)
+    fam, _, path = (r.get("stdout") or "").partition("|")
+    return {"requested": family, "matched": fam.strip(), "path": path.strip(),
+            "exact": family.strip().lower() in (fam or "").strip().lower(),
+            "fc_match": True}
+
+
+def pptx_font_inventory(prs):
+    """Every font family the saved PPTX asks for: theme roles + explicit runs."""
+    out = {}
+    theme = dk.theme_info(prs, 0)
+    for key in ("major", "minor"):
+        f = (theme.get("fonts", {}) or {}).get(key, {}) or {}
+        for tag in ("latin", "ea", "cs"):
+            fam = f.get(tag)
+            if fam and not str(fam).startswith("+"):
+                out.setdefault(fam, set()).add(f"theme_{key}_{tag}")
+    def scan(shapes):
+        for sh in shapes:
+            if getattr(sh, "has_text_frame", False):
+                for p in sh.text_frame.paragraphs:
+                    for run in p.runs:
+                        if run.font.name and not str(run.font.name).startswith("+"):
+                            out.setdefault(run.font.name, set()).add("explicit_run")
+            if getattr(sh, "has_table", False):
+                for row in sh.table.rows:
+                    for cell in row.cells:
+                        for p in cell.text_frame.paragraphs:
+                            for run in p.runs:
+                                if run.font.name and not str(run.font.name).startswith("+"):
+                                    out.setdefault(run.font.name, set()).add("explicit_table")
+    for slide in prs.slides:
+        scan(slide.shapes)
+    for master in prs.slide_masters:
+        scan(getattr(master, "shapes", []) or [])
+        for layout in master.slide_layouts:
+            scan(getattr(layout, "shapes", []) or [])
+    return {fam: sorted(roles) for fam, roles in out.items()}
 
 
 def verify(pptx_path, pdf_path, plan, manifest, outdir, dpi):
@@ -207,6 +333,58 @@ def verify(pptx_path, pdf_path, plan, manifest, outdir, dpi):
                            "message": "text outside the page edge",
                            "detail": out_of_bounds[:5]})
             info["status"] = "failed"
+        # per-shape overflow: the rendered text must stay inside its own box
+        page_chars, page_char_boxes = page_char_map(page)
+        page_norm, page_map = norm_char_map(page_chars, page_char_boxes)
+        bbox_checks = []
+        for tb in exp_slide.get("text_boxes", []):
+            t = re.sub(r"\s+", "", norm_text(tb.get("text")))
+            if len(t) < 8 or len(t) > 600:
+                continue
+            r = tb.get("rect_in")
+            if not r:
+                continue
+            target_pt = (r[0] * 72.0, r[1] * 72.0,
+                         (r[0] + r[2]) * 72.0, (r[1] + r[3]) * 72.0)
+            bb = substring_bbox(page_norm, page_map, t, target_pt)
+            if bb is None:
+                # try the first line only (tables/notes may reorder text)
+                first = re.sub(r"\s+", "",
+                               norm_text((tb.get("text") or "").split("\n")[0]))
+                if len(first) >= 12:
+                    bb = substring_bbox(page_norm, page_map, first, target_pt)
+            rec = {"name": tb.get("name"), "text": (tb.get("text") or "")[:90],
+                   "target_pt": [round(v * 72.0, 1) for v in r]}
+            if bb is None:
+                rec["status"] = "not_located"
+                bbox_checks.append(rec)
+                continue
+            target = (r[0] * 72.0, r[1] * 72.0, (r[0] + r[2]) * 72.0,
+                      (r[1] + r[3]) * 72.0)
+            over = {"left": round(target[0] - bb[0], 1),
+                    "top": round(target[1] - bb[1], 1),
+                    "right": round(bb[2] - target[2], 1),
+                    "bottom": round(bb[3] - target[3], 1)}
+            # glyph ascent/descent may legitimately paint a few points above or
+            # left of the box; horizontal/vertical growth is what matters.
+            weighted = {"left": max(0.0, over["left"] - 10.0),
+                        "top": max(0.0, over["top"] - 12.0),
+                        "right": max(0.0, over["right"] - 2.0),
+                        "bottom": max(0.0, over["bottom"] - 2.0)}
+            worst = max(weighted.values())
+            rec.update({"bbox": [round(v, 1) for v in bb], "overflow_pt": over,
+                        "status": ("error" if worst > 14 else
+                                   "warn" if worst > 6 else "ok")})
+            bbox_checks.append(rec)
+            if worst > 6:
+                issues.append({
+                    "slide": pno + 1,
+                    "severity": "error" if worst > 14 else "warn",
+                    "message": f"text '{str(tb.get('text'))[:40]}' overflows its shape "
+                               f"box by {worst:.1f} pt in the render",
+                    "detail": rec})
+                if worst > 14:
+                    info["status"] = "failed"
         # pictures
         placed = []
         for im in page.get_image_info():
@@ -215,9 +393,22 @@ def verify(pptx_path, pdf_path, plan, manifest, outdir, dpi):
             if w < 60 or h < 60 or (w * h) < 0.01 * page.rect.width * page.rect.height:
                 continue
             dpi_eff = im["width"] / (w / 72.0) if w else None
+            native_ar = (im["width"] / im["height"]) if im["height"] else None
+            disp_ar = (w / h) if h else None
+            ar_delta = (abs(native_ar - disp_ar) / native_ar
+                        if native_ar and disp_ar else None)
             placed.append({"bbox": [round(v, 1) for v in im["bbox"]],
                            "px": [im["width"], im["height"]],
+                           "aspect_native": round(native_ar, 4) if native_ar else None,
+                           "aspect_rendered": round(disp_ar, 4) if disp_ar else None,
+                           "aspect_delta": round(ar_delta, 4) if ar_delta is not None else None,
                            "effective_dpi": round(dpi_eff, 1) if dpi_eff else None})
+            if ar_delta is not None and ar_delta > 0.02:
+                issues.append({"slide": pno + 1, "severity": "error",
+                               "message": f"rendered picture aspect differs from its pixels "
+                                          f"({native_ar:.3f} vs {disp_ar:.3f}); figure is "
+                                          "stretched", "detail": placed[-1]})
+                info["status"] = "failed"
         expected_pics = len(exp_slide["pictures"])
         if expected_pics and len(placed) < expected_pics:
             issues.append({"slide": pno + 1, "severity": "error",
@@ -241,6 +432,9 @@ def verify(pptx_path, pdf_path, plan, manifest, outdir, dpi):
         per_slide.append({"slide": pno + 1, "chars": len(page.get_text()),
                           "text_chunks_expected": len(exp_slide["texts"]),
                           "missing_text": len(missing), "pictures": placed,
+                          "text_bbox_checks": bbox_checks,
+                          "bbox_overflows": [b for b in bbox_checks
+                                             if b.get("status") in ("warn", "error")],
                           "fonts": sorted(set(fonts)),
                           "preview": str(out_png),
                           "replacement_chars": len(unresolved)})
@@ -265,6 +459,38 @@ def verify(pptx_path, pdf_path, plan, manifest, outdir, dpi):
                               "pdf_fonts_present": sorted(set(candidates))[:8]})
     info["fonts"] = sorted(all_fonts)
     info["theme_fonts"] = theme_fonts
+    inventory = pptx_font_inventory(prs)
+    pdf_keys = {fam_key(x): x for x in all_fonts}
+    font_items, used_substitutions = [], []
+    for fam, roles in sorted(inventory.items()):
+        item = {"family": fam, "roles": roles,
+                "present_in_pdf": fam_key(fam) in pdf_keys,
+                "pdf_family": pdf_keys.get(fam_key(fam))}
+        item.update(_fc_match(fam))
+        only_ea = roles and all(str(r).endswith(("_ea", "_cs")) for r in roles)
+        if not item["present_in_pdf"] and not (only_ea and not has_cjk):
+            used_substitutions.append({
+                "family": fam, "roles": roles,
+                "installed": item.get("exact"),
+                "matched_for_export": item.get("matched"),
+                "pdf_fonts_present": sorted(set(all_fonts))[:12],
+                "reason": ("font not installed; the renderer substituted"
+                           if item.get("exact") is False else
+                           "font not used on rendered text or not embedded")})
+            if item.get("exact") is False:
+                issues.append({"slide": None, "severity": "warn",
+                               "message": f"font {fam!r} is declared by the deck but not "
+                                          f"installed; PDF uses {item.get('matched')!r}"})
+        font_items.append(item)
+    # keep the theme-font substitution view (used by the audit)
+    if not missing_fonts:
+        for sub in used_substitutions:
+            if any(r.startswith("theme_") for r in sub["roles"]):
+                missing_fonts.append({"family": sub["family"],
+                                      "role": ",".join(sub["roles"]),
+                                      "pdf_fonts_present": sub["pdf_fonts_present"]})
+    info["font_inventory"] = font_items
+    info["font_substitutions"] = used_substitutions
     info["substitutions"] = missing_fonts
     info["previews_dir"] = str(preview_dir)
     info["issue_count"] = len(issues)

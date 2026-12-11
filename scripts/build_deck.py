@@ -141,6 +141,149 @@ class DeckBuilder:
             top = 1.35
         return [0.6, top, self.slide_w - 1.2, self.slide_h - top - 0.7]
 
+    @staticmethod
+    def _overlap_area(a, b):
+        if not a or not b:
+            return 0.0
+        dx = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+        dy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+        return dx * dy
+
+    def _title_rect_in(self, layout, slide=None):
+        if slide is not None:
+            ph = dk.title_placeholder(slide)
+            if ph is not None and ph.left is not None:
+                return dk.rect_to_in(ph.left, ph.top, ph.width, ph.height)
+        return dk.layout_info(layout).get("title_rect")
+
+    def figure_region(self, layout, slide=None):
+        """Largest usable figure rectangle that does not sit under the title.
+
+        A real content/picture placeholder is preferred over the generic safe
+        area; any candidate that overlaps the title band or the footer band is
+        penalised, so a picture can never be plated on top of the title.
+        """
+        info = dk.layout_info(layout)
+        title = self._title_rect_in(layout, slide)
+        meta_bottom = 0.0
+        for t in ("FOOTER", "SLIDE_NUMBER", "DATE"):
+            r = info.get("meta_rects", {}).get(t)
+            if r:
+                meta_bottom = max(meta_bottom, r[1])
+        cands = []
+        for ph in info["placeholders"]:
+            if ph["is_title"] or ph["is_meta"]:
+                continue
+            r = ph["rect_in"]
+            if r[2] < 1.4 or r[3] < 1.0:
+                continue
+            cands.append({"rect": r, "kind": ph["type"], "bonus": 15.0})
+        safe = [0.5, 0.35, self.slide_w - 1.0, self.slide_h - 0.35 - 0.75]
+        if title:
+            safe_top = title[1] + title[3] + 0.12
+            safe = [0.5, safe_top, self.slide_w - 1.0,
+                    max(1.0, self.slide_h - safe_top - 0.85)]
+        if meta_bottom:
+            safe[3] = max(1.0, min(safe[3], meta_bottom - safe[1] - 0.05))
+        cands.append({"rect": safe, "kind": "SAFE", "bonus": 0.0})
+
+        def score(c):
+            r = c["rect"]
+            area = r[2] * r[3]
+            penalty = 0.0
+            if title:
+                ov = self._overlap_area(r, title)
+                penalty += 12.0 * (ov / max(0.01, min(area, title[2] * title[3]))) * area
+            if meta_bottom:
+                over = max(0.0, (r[1] + r[3]) - (meta_bottom - 0.02))
+                penalty += 6.0 * over * r[2]
+            return area + c["bonus"] - penalty
+
+        cands.sort(key=score, reverse=True)
+        best = cands[0]["rect"]
+        return [round(v, 4) for v in best]
+
+    def _free_vertical_band(self, rect, obstacles):
+        """Best sub-rect (same left/width) that avoids all obstacle rects."""
+        tops = {round(rect[1], 3)}
+        bottoms = {round(rect[1] + rect[3], 3)}
+        for o in obstacles:
+            tops.add(round(o[1], 3))
+            bottoms.add(round(o[1] + o[3], 3))
+        best = None
+        for top in sorted(tops):
+            for bot in sorted(bottoms):
+                if bot - top < 0.7:
+                    continue
+                cand = [rect[0], top, rect[2], bot - top]
+                if cand[1] < rect[1] - 1e-6 or cand[1] + cand[3] > rect[1] + rect[3] + 1e-6:
+                    continue
+                if any(self._overlap_area(cand, o) > 0.0005 for o in obstacles):
+                    continue
+                if best is None or cand[2] * cand[3] > best[2] * best[3]:
+                    best = cand
+        return best
+
+    def fix_picture_collisions(self, slide, record, slide_index, role=""):
+        """Post-pass: never leave a picture under text. Shrink the picture to the
+        largest free vertical band of its current rectangle (aspect preserved)
+        and record every adjustment in the build log."""
+        title = dk.title_placeholder(slide)
+        obstacles = []
+        for sh in slide.shapes:
+            if not sh.has_text_frame or sh is title:
+                continue
+            if not sh.text_frame.text.strip():
+                continue
+            try:
+                if sh.is_placeholder and dk.ph_type_name(sh) in (
+                        "DATE", "FOOTER", "SLIDE_NUMBER", "HEADER"):
+                    continue
+            except Exception:
+                pass
+            obstacles.append(dk.rect_to_in(sh.left, sh.top, sh.width, sh.height))
+        if title is not None and title.text_frame.text.strip():
+            obstacles.append(dk.rect_to_in(title.left, title.top, title.width, title.height))
+        for sh in list(slide.shapes):
+            try:
+                if not hasattr(sh, "image"):
+                    continue
+            except Exception:
+                continue
+            rect = dk.rect_to_in(sh.left, sh.top, sh.width, sh.height)
+            hits = [o for o in obstacles
+                    if self._overlap_area(rect, o) > 0.01 * max(0.01, rect[2] * rect[3])]
+            if not hits:
+                continue
+            band = self._free_vertical_band(rect, obstacles)
+            if band is None or band[3] < 0.7:
+                # as a last resort move below the title band
+                title_rect = self._title_rect_in(slide.slide_layout, slide)
+                top = (title_rect[1] + title_rect[3] + 0.1) if title_rect else rect[1]
+                band = [rect[0], top, rect[2], max(0.7, self.slide_h - 0.55 - top)]
+            try:
+                px = list(sh.image.size)
+            except Exception:
+                px = None
+            if px:
+                left, top, w, h, _ = dk.contain_rect(px[0], px[1], *band)
+            else:
+                left, top, w, h = band
+            old = [round(v, 3) for v in rect]
+            sh.left, sh.top = Inches(left), Inches(top)
+            sh.width, sh.height = Inches(w), Inches(h)
+            self.log["decisions"].append({
+                "slide": slide_index, "decision": "picture_shrunk_to_free_band",
+                "from_in": old, "to_in": [round(left, 3), round(top, 3),
+                                          round(w, 3), round(h, 3)],
+                "reason": "picture overlapped text (title/caption/bottom-line)"})
+            for fig in record.get("figures") or []:
+                d = fig.get("display_in") or []
+                if len(d) == 4 and all(abs(d[i] - old[i]) < 0.05 for i in range(4)):
+                    fig["display_in"] = [round(left, 3), round(top, 3),
+                                         round(w, 3), round(h, 3)]
+                    fig["effective_dpi"] = round(px[0] / w, 1) if (px and w) else None
+
     def title_fits(self, layout_info, text):
         tr = layout_info.get("title_rect")
         if not tr or not text:
@@ -149,8 +292,10 @@ class DeckBuilder:
         ph_type = "TITLE" if any(p["type"] == "TITLE" for p in layout_info["placeholders"]) else "CENTER_TITLE"
         base_sizes = dk.base_level_sizes(self.prs, layout, ph_type)
         min_pt = float(self.plan["meta"].get("min_title_pt", 22))
+        # 5% width safety margin: the metric estimate is not a full PowerPoint
+        # line-break engine, so keep a little room rather than render past the box
         _scale, overflow, _d, _c, _h = dk.fit_paragraphs(
-            self.meas, [{"text": text}], tr[2], tr[3], base_sizes,
+            self.meas, [{"text": text}], tr[2] * 0.95, tr[3], base_sizes,
             self.theme_fonts()[0], min_pt=min_pt,
             factors=[1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6])
         return not overflow
@@ -185,10 +330,26 @@ class DeckBuilder:
         base_sizes = dk.base_level_sizes(self.prs, layout, dk.ph_type_name(ph))
         base = base_sizes.get(0, 32)
         min_pt = float(self.plan["meta"].get("min_title_pt", 22))
+        factors = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6]
         scale, overflow, details, chosen, height = dk.fit_paragraphs(
-            self.meas, [{"text": title_text}], rect[2], rect[3], base_sizes,
-            self.theme_fonts()[0], min_pt=min_pt,
-            factors=[1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6])
+            self.meas, [{"text": title_text}], rect[2] * 0.95, rect[3], base_sizes,
+            self.theme_fonts()[0], min_pt=min_pt, factors=factors)
+        if overflow:
+            # a title that cannot fit at the readable floor is shortened at a
+            # clause boundary; the plan keeps the full claim and the evidence map
+            # still points at the source sentence.
+            short = self._shorten_title(title_text, rect, base_sizes, min_pt, factors)
+            if short:
+                self.log["decisions"].append({
+                    "slide": slide_index, "decision": "title_shortened_for_fit",
+                    "original": title_text, "displayed": short,
+                    "why": f"full title overflows even at {min_pt}pt in "
+                           f"{rect[2]:.2f}x{rect[3]:.2f}in"})
+                title_text = short
+                scale, overflow, details, chosen, height = dk.fit_paragraphs(
+                    self.meas, [{"text": title_text}], rect[2] * 0.95, rect[3],
+                    base_sizes, self.theme_fonts()[0], min_pt=min_pt,
+                    factors=factors)
         explicit = abs(scale - 1.0) > 0.001
         dk.fill_paragraphs(ph.text_frame, [{"text": title_text}], base_sizes=base_sizes,
                            scale=scale, kind="major", explicit_size=explicit)
@@ -203,6 +364,30 @@ class DeckBuilder:
         return {"method": "placeholder", "idx": ph.placeholder_format.idx,
                 "base_pt": base, "scale": scale, "overflow": overflow,
                 "rect": rect, "details": details}
+
+    def _shorten_title(self, text, rect, base_sizes, min_pt, factors):
+        import re as _re
+        cands = []
+        for sep in ("；", "。", "，", "; ", ", ", " — ", " - ", " "):
+            i = text.rfind(sep)
+            while i > len(text) * 0.42:
+                cand = text[:i].strip().rstrip(" ,;:，；：")
+                if cand:
+                    cands.append(cand)
+                i = text.rfind(sep, 0, i)
+        for frac in (0.92, 0.85, 0.78, 0.7, 0.62, 0.55, 0.48):
+            cands.append(text[:max(10, int(len(text) * frac))].rstrip(" ,;:，；："))
+        seen = set()
+        for cand in cands:
+            if cand in seen or len(cand) < 8:
+                continue
+            seen.add(cand)
+            _sc, ov, _d, _c, _h = dk.fit_paragraphs(
+                self.meas, [{"text": cand}], rect[2], rect[3], base_sizes,
+                self.theme_fonts()[0], min_pt=min_pt, factors=factors)
+            if not ov:
+                return cand
+        return ""
 
     def fill_subtitle(self, slide, layout, text, slide_index):
         ph = dk.find_slide_placeholder(slide, "SUBTITLE")
@@ -302,9 +487,9 @@ class DeckBuilder:
                 self.warn(f"picture placeholder insert failed ({e}); adding picture", slide_index)
                 picture = None
         if picture is None:
-            box = self.content_rect(slide.slide_layout) if slide is not None else box
-            # use a top 75% slice for the picture, caption sits below
-            img_box = [box[0], box[1], box[2], box[3] * 0.72]
+            box = self.figure_region(slide.slide_layout, slide) if slide is not None else box
+            # reserve a caption strip at the bottom of the region
+            img_box = [box[0], box[1], box[2], box[3] * 0.78]
             left, top, width, height, _ = dk.contain_rect(px[0], px[1], *img_box) if px else (*img_box, 1.0)
             picture = slide.shapes.add_picture(raster_path, Inches(left), Inches(top),
                                                Inches(width), Inches(height))
@@ -666,6 +851,8 @@ class DeckBuilder:
         record["takeaway"] = s.get("takeaway", "")
         record["figure_spec"] = s.get("figure")
         record["images_spec"] = s.get("images")
+        if role in ("figure", "bullets", "table", "two_col", "conclusion", "blank"):
+            self.fix_picture_collisions(slide, record, slide_index, role)
         self.manifest["slides"].append(record)
         self.manifest["slides_meta"].append({
             "slide_index": slide_index, "plan_index": plan_index, "role": role,
@@ -682,7 +869,7 @@ class DeckBuilder:
         caption_ph = None
         if bodies:
             caption_ph = bodies[0]
-        content_box = self.content_rect(layout)
+        content_box = self.figure_region(layout, slide)
         if reserve_bottom:
             content_box = [content_box[0], content_box[1], content_box[2],
                            max(1.0, content_box[3] - reserve_bottom)]
@@ -754,6 +941,12 @@ class DeckBuilder:
         # Reserve caption space below the picture if a caption is supplied.
         cap_text = str(fig.get("caption") or "").strip()
         number = str(fig.get("number") or "Figure").strip()
+        title_rect = self._title_rect_in(layout, slide)
+        pic_title_overlap = False
+        if pic_ph is not None and title_rect:
+            pic_title_overlap = self._overlap_area(
+                dk.rect_to_in(pic_ph.left, pic_ph.top, pic_ph.width, pic_ph.height),
+                title_rect) > 0.001
         if starter_pic is not None:
             # old content placeholders are empty now; drop them so they cannot
             # overlap the preserved picture or the conclusion band
@@ -767,8 +960,11 @@ class DeckBuilder:
                 # keep the preserved picture above the caption and the bottom-line
                 # band; shrink it proportionally if it used the full content area
                 top_in = (starter_pic.top or 0) / dk.EMU_IN
+                top_in = max(top_in, content_box[1])
+                starter_pic.top = Inches(top_in)
                 limit_bottom = (content_box[1] + content_box[3]
-                                - (0.75 if cap_text else 0.08))
+                                - (0.75 if cap_text else 0.08)
+                                - (reserve_bottom or 0.0))
                 if px and px[1] and top_in + h_in > limit_bottom:
                     new_h = max(0.6, limit_bottom - top_in)
                     new_w = new_h * px[0] / px[1]
@@ -796,7 +992,7 @@ class DeckBuilder:
                            "rasterised": False}
             except Exception:
                 fig_rec = {"path": str(path), "method": "starter_existing_picture"}
-        elif pic_ph is not None and not reserve_bottom:
+        elif pic_ph is not None and not reserve_bottom and not pic_title_overlap:
             pic_box = dk.rect_to_in(pic_ph.left, pic_ph.top, pic_ph.width, pic_ph.height)
             fig_rec = self.place_picture(slide, pic_ph, path, slide_index)
         else:

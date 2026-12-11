@@ -1,29 +1,31 @@
 # Synthetic self-test example (NOT a formal case result)
 
-Everything in this directory comes from `tests/run_selftest.py`, which generates a
-throw-away template and a synthetic 3-page paper (one figure, one pipe table). All
-authors, numbers and findings are fictional; the files exist only to show the
-interface and the audit output.
+These files are the text-only record of `tests/run_selftest.py`, which generates a
+throw-away 4:3 template (python-pptx's built-in master/layouts), a synthetic
+3-page Markdown paper with one figure and one pipe table, and an 8-slide plan,
+then runs the whole pipeline (auto plan → build → LibreOffice export → audit →
+evidence → version).
 
-Paths that pointed into the temporary run directory are rewritten as
-`$EXAMPLE_ROOT` so no machine-specific path leaks into the package.
+They demonstrate the output contract and are clearly **synthetic**; they are not
+answers to any organizer case and must not be read as benchmark results.
 
-| File | What it is |
+| File | What it shows |
 |---|---|
-| `selftest_case.json` | the synthetic `case.json` (8-slide budget) |
-| `selftest_plan.json` | the extractive `auto_plan.py` draft used for the run |
-| `selftest_audit.json/.md` | all gates + per-slide quality rows |
-| `selftest_evidence_map.json/.md` | slide → claim → quote/page → figure → status |
-| `selftest_notes.md` | the generated speaker script |
-| `selftest_source_index.json` | page text/captions/figure crops |
-| `selftest_result.json` | the full `result.json` (`status=partial` because the test machine lacks the template's Calibri font and the auto plan lacks authored provenance; no gate fails) |
+| `selftest_case.json` | minimal case input |
+| `selftest_plan.json` | the auto-generated extractive plan used for the build |
+| `selftest_result.json` | full `result.json` (gates, per-slide rows, sources, uncertainties) |
+| `selftest_evidence_map.md` | page → claim → source locator → figure table |
+| `selftest_audit.md` / `.json` | the gate table and per-slide details |
+| `selftest_inheritance.json` | slide → layout → master → theme hash chain |
+| `selftest_font_report.json` | declared fonts vs PDF fonts and substitutions |
+| `selftest_overflow_report.json` | PDF text bbox vs saved shape rectangles |
+| `selftest_notes.md` | speaker script |
+| `selftest_source_text.md` | the indexed synthetic source text |
 
-The self-test passed **27/27** checks on the authoring machine with a real
-LibreOffice Impress export: 8-slide PPTX + 8-page PDF + 8 PNG previews, no failing
-gate, an edit → `v002` one-slide diff, and a successful rollback to `v001`.
-
-To reproduce:
+Reproduce with (LibreOffice Impress recommended for the real export check):
 
 ```bash
 python3 tests/run_selftest.py
 ```
+
+The run prints a JSON summary; `--keep` keeps the working directory.

@@ -230,6 +230,31 @@ def main():
     per = (result.get("checks") or {}).get("per_slide") or []
     check("per_slide_table", len(per) == int(deck.get("slide_count") or 0),
           len(per))
+    for gate in ("master_layout_chain", "font_substitution", "overflow_render",
+                 "batch_consistency", "figure_integrity", "layout_inheritance"):
+        check(f"gate:{gate}", gate in gates, gate_status(gates.get(gate)))
+    inh_path = out_dir / "inheritance.json"
+    inh = json.loads(inh_path.read_text(encoding="utf-8")) if inh_path.exists() else {}
+    check("inheritance_json",
+          bool(inh.get("slides")) and all(s.get("status") == "pass"
+                                          for s in inh.get("slides") or []),
+          {"slides": len(inh.get("slides") or []),
+           "problems": inh.get("problems")})
+    check("inheritance_parts_identical",
+          all(s.get("layout_xml_identical") and s.get("master_xml_identical")
+              and s.get("theme_xml_identical") for s in inh.get("slides") or []),
+          inh.get("extra_layout_parts"))
+    frep_path = out_dir / "font_report.json"
+    frep = json.loads(frep_path.read_text(encoding="utf-8")) if frep_path.exists() else {}
+    check("font_report",
+          bool(frep.get("pptx_font_inventory")) and "substitutions" in frep,
+          {"fonts": len(frep.get("pptx_font_inventory") or []),
+           "substitutions": len(frep.get("substitutions") or [])})
+    ovp_path = out_dir / "overflow_report.json"
+    ovp = json.loads(ovp_path.read_text(encoding="utf-8")) if ovp_path.exists() else {}
+    checked = sum(int((r or {}).get("shape_boxes_checked") or 0)
+                  for r in ovp.get("per_slide") or [])
+    check("overflow_report", checked > 0, {"shape_boxes_checked": checked})
     fig_slides = [s for s in per if s.get("figure_link")]
     check("figure_conclusion_slide", len(fig_slides) >= 1,
           [s.get("slide") for s in fig_slides])

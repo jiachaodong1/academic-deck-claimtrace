@@ -80,6 +80,42 @@ def find_quote_page(primary, quote):
     return None
 
 
+def _heading_only(text: str, heading: str = "") -> bool:
+    """True when a candidate title is just a section label, not a claim."""
+    t = norm(text)
+    h = norm(heading)
+    if not t:
+        return True
+    bare_h = re.sub(r"^\d+(?:\.\d+)*[.)、．]?\s*", "", h)
+    if h and t in (h, bare_h):
+        return True
+    if re.match(r"^\d+(?:\.\d+)*[.)、．]?\s*(abstract|introduction|related work|"
+                r"background|methods?|methodology|results?|findings|discussion|"
+                r"limitations?|conclusions?|references|摘要|引言|前言|背景|方法|"
+                r"结果|讨论|结论|参考文献)\s*$", t, re.I):
+        return True
+    words = len(re.findall(r"[A-Za-z0-9]+", t))
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", t))
+    return words < 3 and cjk < 6
+
+
+def _first_quote(section) -> str:
+    """A verbatim, single-sentence quote from a section (authors/labels skipped)."""
+    for sent in sentences(section.get("text", "")):
+        if not _heading_only(sent, section.get("heading", "")):
+            return trim(sent, 180)
+    return trim(section.get("text", ""), 180)
+
+
+def ev_ref(primary, quote: str, default_page, heading: str = "") -> str:
+    """Locator whose page is the page the (trimmed) quote actually occurs on."""
+    page = find_quote_page(primary, quote) or default_page
+    ref = f"p.{page}" if page not in (None, "") else "source"
+    if heading:
+        ref = f"{ref} {heading}".strip()
+    return ref
+
+
 def trim(s: str, limit: int = 240) -> str:
     s = norm(s)
     if len(s) <= limit:
@@ -378,6 +414,7 @@ def build_plan(case_json, source_index, case_id, max_slides):
     max_slides = max(5, min(int(max_slides), 60))
 
     slides = []
+    used_claims = set()
     subtitle = " · ".join(x for x in (norm(authors), norm(venue)) if x)
     first = sections[0] if sections else {"page": 1, "heading": "", "text": ""}
     slides.append({
@@ -387,9 +424,11 @@ def build_plan(case_json, source_index, case_id, max_slides):
         "takeaway": trim(first.get("text", ""), 180) if first.get("text") else title,
         "notes": (f"Open with the paper's own framing on p.{first.get('page', 1)}. "
                   "State the question, why it matters and what the audience will see."),
-        "evidence": [{"ref": f"p.{first.get('page', 1)} {first.get('heading', '')}".strip(),
-                      "quote": trim(first.get("text", ""), 160) if first.get("text") else ""}],
+        "evidence": [{"ref": ev_ref(primary, _first_quote(first), first.get("page", 1),
+                                    first.get("heading", "")),
+                      "quote": _first_quote(first)}],
     })
+    used_claims.add(norm_key(title))
 
     # content sections, leaving room for figures, a table and a closing slide
     budget = max_slides - 1
@@ -406,17 +445,26 @@ def build_plan(case_json, source_index, case_id, max_slides):
                 break
         fig_title, fig_take = claim_from_figure(
             num, cap, primary.get("full_text") or "", page_text)
+        fig_claim = trim(fig_title or cap, 120)
+        cap_body = re.sub(r"^(figure|fig\.?|table|图|表)\s*[0-9A-Za-z]+[.:：]?\s*",
+                          "", cap, flags=re.I)
+        if norm_key(fig_claim) in used_claims or _heading_only(fig_claim):
+            for alt in (trim(fig_take, 120), trim(cap_body, 120), trim(cap, 120)):
+                if alt and norm_key(alt) not in used_claims and not _heading_only(alt):
+                    fig_claim = alt
+                    break
+        used_claims.add(norm_key(fig_claim))
         fig_slides.append({
             "role": "figure",
-            "title": trim(fig_title or cap, 120),
+            "title": fig_claim,
             "figure": {"path": fig.get("path", ""), "number": num,
                        "caption": cap, "ref": f"p.{fig.get('page', '')} {num}".strip()},
             "takeaway": trim(fig_take, 180),
             "notes": talk_notes(page_text or primary.get("full_text", ""),
                                 [cap, fig_title, fig_take],
                                 fig.get("page", ""), num, role="figure"),
-            "evidence": [{"ref": f"p.{fig.get('page', '')} {num}".strip(),
-                          "quote": trim(fig_take or cap, 160)}],
+            "evidence": [{"ref": ev_ref(primary, cap, fig.get("page", ""), num),
+                          "quote": cap}],
         })
 
     # table slide candidate: first parsed pipe table with a caption
@@ -460,8 +508,10 @@ def build_plan(case_json, source_index, case_id, max_slides):
                 "notes": talk_notes(page_text, [cap_clean, tbl_claim],
                                     cap.get("page", ""),
                                     cap.get("number", "Table"), role="table"),
-                "evidence": [{"ref": f"p.{cap.get('page', '')} {cap.get('number', 'Table')}".strip(),
-                              "quote": cap_clean}],
+                "evidence": [{"ref": ev_ref(primary, raw_cap or cap_clean,
+                                            cap.get("page", ""),
+                                            cap.get("number", "Table")),
+                              "quote": raw_cap or cap_clean}],
             }
 
     reserve_closing = 1 if sections else 0
@@ -477,15 +527,33 @@ def build_plan(case_json, source_index, case_id, max_slides):
         bullets = pick_bullets(sec.get("text", ""), want=4)
         if not bullets:
             continue
-        claim = choose_claim(bullets, sec.get("heading", ""))
+        fresh = [b for b in bullets if norm_key(b) not in used_claims]
+        claim = choose_claim(fresh or bullets, "")
+        if (not claim or _heading_only(claim, sec.get("heading", ""))
+                or norm_key(claim) in used_claims):
+            subs = [x for x in sentences(sec.get("text", ""))
+                    if not _heading_only(x, sec.get("heading", ""))
+                    and len(x.split()) >= 4 and norm_key(x) not in used_claims]
+            pick = ""
+            for x in subs:
+                if ql._has_claim_signal(x) or ql.numbers_in(x):
+                    pick = x
+                    break
+            pick = pick or (subs[0] if subs else
+                            (fresh[0] if fresh else
+                             (bullets[0] if bullets else sec.get("heading", ""))))
+            claim = trim(pick, 140)
+        used_claims.add(norm_key(claim))
         # keep the claim sentence off the bullet list when there are enough
         # remaining bullets, so the title is not repeated verbatim on the slide
         remaining = [b for b in bullets if norm_key(b) != norm_key(claim)]
         if len(remaining) < 2:
             remaining = bullets
-        ev = [{"ref": f"p.{find_quote_page(primary, b) or sec.get('page', 1)} "
-                      f"{sec.get('heading', '')}".strip(),
-               "quote": trim(b, 150)} for b in remaining[:3]]
+        ev = []
+        for b in remaining[:3]:
+            q = trim(b, 150)
+            ev.append({"ref": ev_ref(primary, q, sec.get("page", 1),
+                                     sec.get("heading", "")), "quote": q})
         content_slides.append({
             "role": "bullets",
             "title": trim(claim, 140),
@@ -515,7 +583,24 @@ def build_plan(case_json, source_index, case_id, max_slides):
     if closing is not None:
         bullets = pick_bullets(closing.get("text", ""), want=3)
         if bullets:
-            claim = choose_claim(bullets, closing.get("heading", "Conclusions"))
+            fresh = [b for b in bullets if norm_key(b) not in used_claims]
+            claim = choose_claim(fresh or bullets, "")
+            if (not claim or _heading_only(claim, closing.get("heading", ""))
+                    or norm_key(claim) in used_claims):
+                subs = [x for x in sentences(closing.get("text", ""))
+                        if not _heading_only(x, closing.get("heading", ""))]
+                pick = ""
+                for x in subs:
+                    if ql._has_claim_signal(x) or ql.numbers_in(x):
+                        pick = x
+                        break
+                if not pick and subs:
+                    pick = subs[0]
+                claim = trim(pick or
+                             (f"{closing.get('heading', 'Conclusion')}: "
+                              f"{bullets[0]}" if bullets else
+                              closing.get("heading", "Conclusions")), 140)
+            used_claims.add(norm_key(claim))
             closing_slide = {
                 "role": "conclusion",
                 "title": trim(claim, 140),
@@ -524,8 +609,9 @@ def build_plan(case_json, source_index, case_id, max_slides):
                 "notes": talk_notes(closing.get("text", ""), bullets + [claim],
                                     closing.get("page", ""),
                                     closing.get("heading", ""), role="conclusion"),
-                "evidence": [{"ref": f"p.{find_quote_page(primary, bullets[0]) or closing.get('page', '')} "
-                                      f"{closing.get('heading', '')}".strip(),
+                "evidence": [{"ref": ev_ref(primary, trim(bullets[0], 150),
+                                            closing.get("page", ""),
+                                            closing.get("heading", "")),
                               "quote": trim(bullets[0], 150)}],
             }
 

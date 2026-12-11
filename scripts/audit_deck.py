@@ -23,6 +23,7 @@ import deckkit as dk
 import quality as ql
 
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 
 NUM_RE = re.compile(r"\d[\d,]*\.?\d*%?")
 PAGE_REF_RE = re.compile(r"\b(?:p\.?|page)\s*(\d+)\b", re.IGNORECASE)
@@ -87,6 +88,12 @@ class Auditor:
         for mi, master in enumerate(self.prs.slide_masters):
             for layout in master.slide_layouts:
                 self.layout_parts[str(layout.part.partname)] = (mi, layout)
+        # OPC-level inheritance evidence: layout -> master -> theme part hashes
+        self.tpl_layouts = self._layout_map(self.template)
+        self.out_layouts = self._layout_map(self.prs)
+        self.tpl_masters = self._master_map(self.template)
+        self.out_masters = self._master_map(self.prs)
+        self.inheritance = {}
         self.findings = []
         self.gates = {}
 
@@ -95,6 +102,218 @@ class Auditor:
         fonts = theme.get("fonts", {})
         return (fonts.get("major", {}).get("latin") or "DejaVu Sans",
                 fonts.get("minor", {}).get("latin") or "DejaVu Sans")
+
+    @staticmethod
+    def _part_digest(part):
+        try:
+            return dk.sha256_bytes(part.blob)
+        except Exception:
+            return None
+
+    def _master_map(self, prs):
+        out = {}
+        for mi, master in enumerate(prs.slide_masters):
+            theme_part = None
+            for rel in master.part.rels.values():
+                if rel.reltype == RT.THEME:
+                    theme_part = rel.target_part
+                    break
+            out[str(master.part.partname)] = {
+                "index": mi, "sha256": self._part_digest(master.part),
+                "theme_part": str(theme_part.partname) if theme_part else None,
+                "theme_sha256": self._part_digest(theme_part) if theme_part else None}
+        return out
+
+    def _layout_map(self, prs):
+        out = {}
+        for master in prs.slide_masters:
+            for layout in master.slide_layouts:
+                out[str(layout.part.partname)] = {
+                    "name": layout.name,
+                    "sha256": self._part_digest(layout.part),
+                    "master_part": str(layout.slide_master.part.partname),
+                    "placeholders": {
+                        ph.placeholder_format.idx: {
+                            "type": dk.ph_type_name(ph),
+                            "rect_in": dk.rect_to_in(ph.left, ph.top, ph.width, ph.height)}
+                        for ph in layout.placeholders}}
+        return out
+
+    def check_inheritance(self):
+        """Prove master/layout/theme/placeholder inheritance at the OPC level."""
+        chains, problems = [], []
+        tpl_parts = set(self.tpl_layouts)
+        extra_layouts = sorted(set(self.out_layouts) - tpl_parts)
+        missing_layouts = sorted(tpl_parts - set(self.out_layouts))
+        if extra_layouts:
+            problems.append(f"{len(extra_layouts)} layout part(s) not present in the template")
+            self.add("inheritance", "error",
+                     "output contains layout part(s) that are not in the template: "
+                     + ", ".join(extra_layouts[:5]))
+        if missing_layouts:
+            self.add("inheritance", "warn",
+                     "template layout part(s) missing from the output: "
+                     + ", ".join(missing_layouts[:5]))
+        tpl_master_parts = set(self.tpl_masters)
+        out_master_parts = set(self.out_masters)
+        if not tpl_master_parts.issubset(out_master_parts):
+            problems.append("output lost a template master")
+            self.add("inheritance", "error", "a template slide master is missing")
+        for idx, slide in enumerate(self.prs.slides, start=1):
+            layout_part = dk.slide_rel_target(slide, "/slideLayout")
+            rec = {"slide": idx, "layout_part": layout_part}
+            ol = self.out_layouts.get(layout_part)
+            tl = self.tpl_layouts.get(layout_part)
+            if ol is None:
+                problems.append(f"slide {idx}: layout not resolvable")
+                rec["status"] = "fail"
+                rec["reason"] = "layout part not in the output package"
+                chains.append(rec)
+                continue
+            master_part = ol["master_part"]
+            om = self.out_masters.get(master_part)
+            tm = self.tpl_masters.get(master_part)
+            rec.update({"layout_name": ol["name"],
+                        "layout_sha256": ol["sha256"],
+                        "layout_in_template": tl is not None,
+                        "layout_xml_identical": bool(tl and tl["sha256"] == ol["sha256"]),
+                        "master_part": master_part,
+                        "master_in_template": tm is not None,
+                        "master_xml_identical": bool(
+                            om and tm and om["sha256"] == tm["sha256"]),
+                        "theme_part": (om or {}).get("theme_part"),
+                        "theme_xml_identical": bool(
+                            om and tm and om.get("theme_sha256") == tm.get("theme_sha256"))})
+            # placeholder inheritance: idx/type must exist in the layout; geometry
+            # stays inherited unless the item is a picture placeholder (the picture
+            # itself carries the fitted extent).
+            mapped, mismatched, overridden, geom_changed = 0, [], [], []
+            for ph in slide.placeholders:
+                sidx = ph.placeholder_format.idx
+                lph = (tl or {}).get("placeholders", {}).get(sidx) if tl else None
+                if lph is None:
+                    if (tl or {}).get("placeholders"):
+                        mismatched.append({"idx": sidx, "issue": "no layout placeholder"})
+                    continue
+                mapped += 1
+                if lph["type"] != dk.ph_type_name(ph):
+                    mismatched.append({"idx": sidx,
+                                       "issue": f"type {lph['type']}->{dk.ph_type_name(ph)}"})
+                explicit = dk.placeholder_has_explicit_xfrm(ph)
+                is_pic = hasattr(ph, "image")
+                rect = dk.rect_to_in(ph.left, ph.top, ph.width, ph.height)
+                delta = max(abs(rect[i] - lph["rect_in"][i]) for i in range(4))
+                if delta > 0.01:
+                    if is_pic:
+                        pass
+                    elif explicit:
+                        overridden.append({"idx": sidx, "delta_in": round(delta, 3)})
+                    else:
+                        geom_changed.append({"idx": sidx, "delta_in": round(delta, 3)})
+            rec.update({"placeholders_mapped": mapped,
+                        "placeholder_mismatch": mismatched,
+                        "placeholder_xfrm_overridden": overridden,
+                        "placeholder_geometry_changed": geom_changed})
+            good = (rec["layout_in_template"] and rec["layout_xml_identical"]
+                    and rec["master_in_template"] and rec["master_xml_identical"]
+                    and rec["theme_xml_identical"] and not mismatched
+                    and not geom_changed)
+            rec["status"] = "pass" if good else "fail"
+            if not good:
+                problems.append(f"slide {idx}: inheritance chain incomplete")
+                self.add("inheritance", "error",
+                         f"slide {idx}: master/layout/theme inheritance is not intact",
+                         idx, {k: rec.get(k) for k in (
+                             "layout_in_template", "layout_xml_identical",
+                             "master_in_template", "master_xml_identical",
+                             "theme_xml_identical", "placeholder_mismatch",
+                             "placeholder_geometry_changed")})
+            chains.append(rec)
+        self.inheritance = {
+            "template": {"masters": self.tpl_masters, "layout_count": len(self.tpl_layouts),
+                         "slide_size_in": [round(self.template.slide_width / dk.EMU_IN, 3),
+                                           round(self.template.slide_height / dk.EMU_IN, 3)]},
+            "output": {"masters": self.out_masters, "layout_count": len(self.out_layouts),
+                       "slide_size_in": [round(self.prs.slide_width / dk.EMU_IN, 3),
+                                         round(self.prs.slide_height / dk.EMU_IN, 3)]},
+            "slides": chains,
+            "extra_layout_parts": extra_layouts,
+            "missing_layout_parts": missing_layouts,
+            "problems": problems}
+        self.gate("master_layout_chain", "fail" if problems else "pass",
+                  {"slides_checked": len(chains),
+                   "layout_parts_template": len(self.tpl_layouts),
+                   "layout_parts_output": len(self.out_layouts),
+                   "master_parts_template": len(self.tpl_masters),
+                   "master_parts_output": len(self.out_masters),
+                   "problems": problems, "slides": chains})
+
+    def check_fonts(self):
+        """Font inventory (theme + explicit), install status and export substitution."""
+        inv = {}
+        if self.render and self.render.get("font_inventory"):
+            for item in self.render.get("font_inventory") or []:
+                inv[item["family"]] = item
+        else:
+            theme = self.theme.get("fonts", {}) or {}
+            for key in ("major", "minor"):
+                for tag in ("latin", "ea", "cs"):
+                    fam = (theme.get(key, {}) or {}).get(tag)
+                    if fam and not str(fam).startswith("+"):
+                        inv.setdefault(fam, {"family": fam, "roles": []})
+                        inv[fam]["roles"] = sorted(set(
+                            inv[fam].get("roles", []) + [f"theme_{key}_{tag}"]))
+            for slide in self.prs.slides:
+                for sh in slide.shapes:
+                    if not getattr(sh, "has_text_frame", False):
+                        continue
+                    for p in sh.text_frame.paragraphs:
+                        for run in p.runs:
+                            if run.font.name and not str(run.font.name).startswith("+"):
+                                inv.setdefault(run.font.name, {"family": run.font.name,
+                                                               "roles": []})
+                                inv[run.font.name]["roles"] = sorted(set(
+                                    inv[run.font.name].get("roles", []) + ["explicit_run"]))
+        import shutil as _sh
+        fc = _sh.which("fc-match")
+        items, missing, substitutions = [], [], []
+        for fam, item in sorted(inv.items()):
+            rec = dict(item)
+            rec["family"] = fam
+            if fc:
+                r = dk.run([fc, "-f", "%{family}|%{file}", fam], timeout=20)
+                matched, _, path = (r.get("stdout") or "").partition("|")
+                rec["matched_family"] = matched.strip()
+                rec["font_file"] = path.strip()
+                rec["installed"] = fam.strip().lower() in matched.strip().lower()
+            else:
+                rec["installed"] = None
+            present = item.get("present_in_pdf")
+            if rec.get("installed") is False or present is False:
+                missing.append(rec)
+                if any(str(x).startswith("theme_") for x in rec.get("roles", [])):
+                    substitutions.append({
+                        "family": fam, "roles": rec.get("roles"),
+                        "matched": rec.get("matched_family"),
+                        "present_in_pdf": present})
+            items.append(rec)
+        repl_chars = 0
+        for rec in (self.render or {}).get("per_slide", []) or []:
+            repl_chars += int(rec.get("replacement_chars") or 0)
+        broken = [r for r in items
+                  if r.get("installed") is False and not r.get("present_in_pdf")]
+        status = "fail" if repl_chars else "pass"
+        self.gate("font_substitution", status,
+                  {"fonts": items,
+                   "not_installed": [r["family"] for r in missing
+                                     if r.get("installed") is False],
+                   "export_substitutions": substitutions,
+                   "replacement_chars": repl_chars,
+                   "note": ("Theme/declared fonts stay in the PPTX; the PDF font list "
+                            "is compared against them and every substitution is "
+                            "recorded. A missing font is a warning on the theme gate, "
+                            "not a silent swap."),
+                   "broken_text_fonts": [r["family"] for r in broken]})
 
     def add(self, area, severity, message, slide=None, evidence=None):
         rec = {"area": area, "severity": severity, "message": message,
@@ -561,8 +780,114 @@ class Auditor:
             if len(geoms) > 1:
                 self.add("batch", "warn",
                          f"title geometry differs across slides using {layout_part}: {sorted(geoms)}")
-        self.gate("batch_consistency", "pass" if not problems else "warn",
-                  {"issues": problems, "footer": footer, "page_numbers": page_numbers})
+        # footer text equality, page-number values, title/body geometry + fonts
+        rows = []
+        footer_texts = {}
+        title_sizes = {}
+        body_rects = {}
+        bad_numbers = []
+        for idx, slide in enumerate(self.prs.slides, start=1):
+            rec = slide_recs[idx - 1] if idx - 1 < len(slide_recs) else {}
+            row = {"slide": idx, "role": rec.get("role")}
+            ftext = ""
+            for sh in slide.shapes:
+                try:
+                    if sh.is_placeholder and dk.ph_type_name(sh) == "FOOTER":
+                        ftext = sh.text_frame.text.strip()
+                        break
+                except Exception:
+                    continue
+            if ftext:
+                footer_texts.setdefault(ftext, []).append(idx)
+            row["footer"] = ftext
+            num_text = ""
+            for sh in slide.shapes:
+                try:
+                    if sh.is_placeholder and dk.ph_type_name(sh) == "SLIDE_NUMBER":
+                        num_text = sh.text_frame.text.strip()
+                        break
+                except Exception:
+                    continue
+            row["page_number"] = num_text
+            if page_numbers and rec.get("role") != "title":
+                if not num_text or num_text != str(idx):
+                    bad_numbers.append({"slide": idx, "found": num_text,
+                                        "expected": str(idx)})
+            layout_part = dk.slide_rel_target(slide, "/slideLayout")
+            t = dk.title_placeholder(slide)
+            if t is not None:
+                sizes = [r.font.size.pt for p in t.text_frame.paragraphs
+                         for r in p.runs if r.font.size is not None]
+                if sizes:
+                    title_sizes.setdefault(layout_part, set()).add(round(max(sizes), 1))
+                row["title_rect_in"] = dk.rect_to_in(t.left, t.top, t.width, t.height)
+            body = [b for b in dk.content_placeholders(slide)
+                    if b.text_frame.text.strip()]
+            if body:
+                b = body[0]
+                row["body_rect_in"] = dk.rect_to_in(b.left, b.top, b.width, b.height)
+                body_rects.setdefault(layout_part, set()).add(
+                    tuple(round(v, 2) for v in row["body_rect_in"]))
+            # margins: text/picture/table shapes must not hug the slide edge
+            sw, sh_ = self.prs.slide_width / dk.EMU_IN, self.prs.slide_height / dk.EMU_IN
+            tight = []
+            for shape in slide.shapes:
+                if is_meta_shape(shape):
+                    continue
+                if not (getattr(shape, "has_text_frame", False)
+                        or getattr(shape, "has_table", False)
+                        or hasattr(shape, "image")):
+                    continue
+                if shape.left is None or shape.top is None:
+                    continue
+                l, t_, w, h = (shape.left / dk.EMU_IN, shape.top / dk.EMU_IN,
+                               (shape.width or 0) / dk.EMU_IN,
+                               (shape.height or 0) / dk.EMU_IN)
+                if l < 0.12 or t_ < 0.08 or l + w > sw - 0.12 or t_ + h > sh_ - 0.08:
+                    tight.append(shape.name)
+            if tight:
+                row["edge_tight"] = tight
+                problems.append({"slide": idx, "issue": "content closer than 0.12in to "
+                                                       "the slide edge: " + ", ".join(tight[:3])})
+                self.add("batch", "warn",
+                         f"slide {idx}: content closer than 0.12in to the slide edge", idx)
+            rows.append(row)
+        if len(footer_texts) > 1:
+            problems.append({"issue": "footer text differs across slides",
+                             "variants": {k[:40]: v[:6] for k, v in footer_texts.items()}})
+            self.add("batch", "warn", "footer text differs across slides")
+        if bad_numbers:
+            self.add("batch", "error",
+                     f"{len(bad_numbers)} slide(s) have a missing or wrong page number")
+            for b in bad_numbers[:8]:
+                problems.append({"slide": b["slide"], "issue":
+                                 f"page number {b['found']!r} != {b['expected']}"})
+        for layout_part, sizes in title_sizes.items():
+            if len(sizes) > 1:
+                problems.append({"issue": f"title font sizes differ within {layout_part}: "
+                                          f"{sorted(sizes)}"})
+                self.add("batch", "warn",
+                         f"title font size differs across slides on {layout_part}: "
+                         f"{sorted(sizes)}")
+        for layout_part, rects in body_rects.items():
+            if len(rects) > 1:
+                problems.append({"issue": f"body geometry differs within {layout_part}"})
+                self.add("batch", "warn",
+                         f"body placeholder geometry differs across slides on "
+                         f"{layout_part}")
+        roles = [r.get("role") for r in slide_recs]
+        if roles and roles[0] != "title":
+            self.add("batch", "warn", "deck does not start with a title/cover slide")
+            problems.append({"issue": "first slide role is not title"})
+        if roles and roles[-1] not in ("conclusion", "references"):
+            self.add("batch", "warn",
+                     "deck does not end with a conclusion/references slide")
+        has_fail = bool(bad_numbers)
+        self.gate("batch_consistency", "fail" if has_fail else
+                  ("warn" if problems else "pass"),
+                  {"issues": problems, "footer": footer, "page_numbers": page_numbers,
+                   "footer_variants": {k[:60]: v for k, v in footer_texts.items()},
+                   "page_number_errors": bad_numbers, "per_slide": rows})
 
     def check_grounding(self):
         has_source = bool(self.source_index and any(
@@ -662,11 +987,31 @@ class Auditor:
                    "expected_pages": len(self.prs.slides),
                    "fonts": self.render.get("fonts"),
                    "substitutions": self.render.get("substitutions"),
+                   "font_substitutions": self.render.get("font_substitutions"),
                    "per_slide_issues": self.render.get("issue_count", 0)})
         for issue in self.render.get("issues", []):
             self.add("render", issue.get("severity", "warn"),
                      f"render slide {issue.get('slide')}: {issue.get('message')}",
                      issue.get("slide"))
+        # independent per-shape overflow check read back from the PDF
+        errs, warns, not_located, total = [], [], 0, 0
+        for rec in self.render.get("per_slide", []) or []:
+            for chk in rec.get("text_bbox_checks", []) or []:
+                total += 1
+                st = chk.get("status")
+                if st == "error":
+                    errs.append({"slide": rec.get("slide"), **{k: chk.get(k) for k in
+                                 ("name", "text", "overflow_pt", "target_pt", "bbox")}})
+                elif st == "warn":
+                    warns.append({"slide": rec.get("slide"), **{k: chk.get(k) for k in
+                                   ("name", "text", "overflow_pt")}})
+                elif st == "not_located":
+                    not_located += 1
+        self.gate("overflow_render", "fail" if errs else ("warn" if warns else "pass"),
+                  {"shape_boxes_checked": total, "errors": errs, "warnings": warns,
+                   "not_located": not_located,
+                   "note": "PDF text bboxes are compared with the shape rectangles "
+                           "from the saved PPTX; >6pt outside is a warning, >14pt an error."})
 
     # ------------------------------------------- editorial quality (v2 gates)
     def _slide_texts(self, slide):
@@ -822,6 +1167,14 @@ class Auditor:
                     fig_reasons = list(fig_reasons) + ["plan has no takeaway for this table"]
                 fig_meta = {"kind": "table", "number": number or None,
                             "caption": caption[:160], "rendered": bool(rendered)}
+            if fig_status == "fail" and not src_text:
+                # starting-deck mode: there is no paper page to bind the
+                # conclusion to, so an unbound takeaway is an author-review
+                # warning rather than a hard failure.
+                fig_status = "warn"
+                fig_reasons = list(fig_reasons) + [
+                    "starting-deck mode: no source page available to bind the "
+                    "conclusion; author review required"]
             if fig_status == "fail":
                 fig_fail += 1
                 self.add("figure_conclusion", "error",
@@ -900,6 +1253,8 @@ class Auditor:
         self.check_package()
         self.check_theme()
         self.check_layouts_and_text()
+        self.check_inheritance()
+        self.check_fonts()
         self.check_content()
         self.check_figures()
         self.check_readability()
@@ -916,6 +1271,7 @@ class Auditor:
             "generated_utc": dk.now_iso(),
             "status": status,
             "gates": self.gates,
+            "inheritance": self.inheritance,
             "findings": self.findings,
             "counts": {"errors": sum(1 for f in self.findings if f["severity"] == "error"),
                        "warnings": sum(1 for f in self.findings if f["severity"] == "warn")},

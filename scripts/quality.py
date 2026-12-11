@@ -52,7 +52,8 @@ reallocate reallocates reallocated compared comparing compare compares
 CJK_CLAIM_MARKERS = ("提高", "降低", "减少", "增加", "显示", "表明", "发现", "优于", "低于",
                      "高于", "导致", "支持", "需要", "保持", "依赖", "提升", "下降", "改善",
                      "证明", "说明", "推动", "抑制", "促进", "达到", "超过", "相比", "差异",
-                     "有效", "显著", "可以", "不能", "未能", "使得", "带来", "产生")
+                     "有效", "显著", "可以", "不能", "未能", "使得", "带来", "产生",
+                     "能够", "检测到", "更多", "更少", "优于", "低于", "高于")
 
 GENERIC_TITLE = re.compile(
     r"^(?:(?:figure|fig\.?|table|tab\.?)\s*[0-9]+[a-z]?[.:：]?\s*)?"
@@ -107,6 +108,12 @@ def _words(text):
 def _has_claim_signal(title):
     low = norm(title)
     words = _words(low)
+    summary_nouns = {"upgrade", "improvement", "benefit", "advantage", "gain",
+                     "effective", "viable", "practical", "robust", "superior",
+                     "feasible", "reliable", "necessary", "sufficient", "key",
+                     "driver", "mechanism", "trade-off", "tradeoff", "gap"}
+    if any(w.lower() in summary_nouns for w in words):
+        return True
     if any(w.lower() in CLAIM_VERBS or
            (w.lower().endswith("ed") and len(w) > 4) or
            (w.lower().endswith("s") and w.lower()[:-1] in CLAIM_VERBS)

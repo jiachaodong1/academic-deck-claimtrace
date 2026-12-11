@@ -21,6 +21,14 @@ deterministic gate that runs on the actual saved PPTX:
 4. **Per-slide overflow is measured, not guessed** — every slide gets its own
    text-fit / readability / render row; text is never shrunk below the readable
    floor. (`text_fit`, `readability`, `slide_quality.per_slide`)
+5. **Inheritance is proven at the OPC level** — every slide's layout, its master
+   and its theme are the *same XML parts* (same partname and SHA-256) as the
+   template, and every slide placeholder maps to a layout placeholder by `idx`
+   and type. Never a lookalike master, never a re-drawn theme.
+   (`master_layout_chain`)
+6. **Fonts are never silently swapped** — the PPTX keeps the theme fonts; the
+   PDF font list is read back and every substitution is recorded with its
+   source role. Replacement glyphs fail the run. (`font_substitution`)
 
 Nothing is called "rendered" until the export has been read back. Nothing is
 called "success" while a gate fails or a warning is unresolved.
@@ -64,6 +72,9 @@ render_report.json           export verification (pages, text, images, fonts)
 source_index.json / source_text.md   page-located source index
 template_profile.json        masters/layouts/placeholders/theme/fonts
 versions/vNNN/               immutable snapshots + diff_from_prev.json
+inheritance.json             slide → layout → master → theme OPC chain + placeholder map
+font_report.json             declared fonts, install status, PDF font list, substitutions
+overflow_report.json         per-shape PDF text-bbox fit + rendered picture aspect
 result.json                  status, gates, per-slide checks, evidence, versions
 ```
 
@@ -197,8 +208,25 @@ Supported roles: `title`, `section`, `bullets`, `two_col` (`columns`), `figure`
   Text that still does not fit is split into continuation slides
   (`" (cont.)"`), which count against the slide budget.
 - Figures are **contained** (aspect delta ≤ 1 %, crop = 0), effective DPI is
-  recorded, captions are verbatim from the source. Tables are native editable
-  tables.
+  recorded, captions are verbatim from the source. The rendered PDF is checked
+  again against the image's intrinsic pixels (delta > 2 % fails). A picture is
+  never plated under the title, caption or bottom-line band: the builder picks a
+  title-safe figure region and a post-pass shrinks residual collisions.
+- Tables are native editable tables.
+- **Inheritance evidence**: `inheritance.json` records, per slide, the layout
+  part and SHA-256, its master part and SHA-256, the theme part and SHA-256,
+  whether each is byte-identical to the template, and the placeholder mapping
+  (`idx`, type, geometry). The gate fails on any mismatch.
+- **Fonts**: `font_report.json` lists every declared/theme font with `fc-match`
+  availability (`installed`), the PDF font families, and one record per
+  substitution. A missing font is reported as a warning; broken/replacement
+  glyphs fail `font_substitution`.
+- **Overflow, twice**: the metric estimate runs before saving; after export the
+  PDF is read back character by character and every expected text box bbox is
+  compared with the saved PPTX rectangle (`overflow_report.json`).
+- **Batch consistency**: footer text equality, page-number sequence (1..N),
+  title geometry/type size and body geometry per layout family, 0.12 in edge
+  margins, and a title-first/conclusion-last page order.
 - `slide_quality.per_slide` in `audit.json` / `result.json` carries one row per
   slide: claim, notes, figure link, text-fit (with overflow detail), readability,
   rendered text presence and preview path. `slide_budget` fails if continuation
@@ -211,13 +239,16 @@ Supported roles: `title`, `section`, `bullets`, `two_col` (`columns`), `figure`
 | `package` | deck opens; slide count/size consistent |
 | `theme_preserved` | theme hashes unchanged from the template |
 | `layout_inheritance` | every slide/placeholder resolves to a template layout |
+| `master_layout_chain` | layout/master/theme parts byte-identical to the template; placeholder geometry inherited; no synthetic layouts |
 | `text_fit` | no estimated overflow; nothing outside the slide |
 | `readability` | effective body ≥ 14 pt, title ≥ 22 pt, aux ≥ 9 pt |
 | `no_overlap` | title/body/picture/caption do not collide |
 | `content_coverage` | title/body/notes/evidence present where required |
-| `figure_integrity` | aspect ratio, crop, DPI, caption text/count/sequence |
-| `batch_consistency` | footer/page-number/title geometry across slides |
+| `figure_integrity` | aspect ratio in the PPTX **and** rendered PDF, crop=0, DPI, caption text/count/sequence |
+| `batch_consistency` | footer equality, page-number sequence, title/body geometry and type size per layout family, edge margins, cover→conclusion order |
 | `grounding` | every number occurs in the source; quotes and pages resolve |
+| `font_substitution` | every declared font inventoried; missing fonts and the PDF substitute recorded; replacement glyphs fail |
+| `overflow_render` | every rendered text bbox compared with its saved shape rectangle (>6 pt warn, >14 pt error) |
 | `export_render` | PDF pages/text/images/fonts verified against the PPTX |
 | `slide_budget` | deck respects the fixed slide count |
 | `claim_per_slide` | **one falsifiable claim per content slide** |
@@ -237,7 +268,9 @@ LibreOffice is absent) marks the export `degraded`, which keeps the result
 | No template | Synthesize a clean default Office theme, record `template_synthesized`, result `partial` |
 | Template only has blank layout | Use blank + theme text boxes; record `fallback_blank` |
 | Placeholder missing / narrow title | Add theme text box or switch layout; record the decision |
-| Text still overflows at the floor | Split into continuation slides; flag unresolvable paragraphs; never shrink below the floor |
+| Text still overflows at the floor | Split into continuation slides; if a title cannot fit at the floor it is shortened at a clause boundary (`title_shortened_for_fit`), never rendered past its box; flag unresolvable paragraphs |
+| Rendered text leaves its shape | `overflow_render` compares the PDF bbox with the saved shape (>6 pt warning, >14 pt error) and the offending text/shape is listed in `overflow_report.json` |
+| Font missing / substituted | Keep the theme font in the PPTX; `font_report.json` records the fc-match candidate and the PDF fonts actually used; never silently swap |
 | Figure missing/corrupt | Record the error and continue; never invent a chart |
 | Bitmap-only figure | Insert the real raster and record effective DPI; do not fabricate data |
 | Figure caption absent | Use only the source's own number/ref if present; warn |
@@ -250,11 +283,15 @@ LibreOffice is absent) marks the export `degraded`, which keeps the result
 ## Result and evidence
 
 `result.json` contains `case_id`, `status`, `summary`, `inputs` (with
-`constraints` and `template_synthesized`), `outputs`, `deck`, `checks.gates`,
-`checks.per_slide`, `checks.slide_quality_summary`, `evidence`, `sources` with
-SHA-256, `uncertainties`, `changes`, `versions`, `artifacts`, `steps` and
-`limitations`; every field requested by `case.json → output_contract` is
-materialised (and file-valued contract entries are copied to the requested name).
+`constraints` and `template_synthesized`), `outputs`, `deck`, `checks.gates`
+(including `master_layout_chain`, `font_substitution`, `overflow_render` and the
+expanded `batch_consistency`), `checks.per_slide`,
+`checks.slide_quality_summary`, `checks.inheritance`, `checks.font_inventory`,
+`checks.bbox_overflows`, `deviations` (per-slide error/warning records),
+`evidence`, `sources` with SHA-256, `uncertainties`, `changes`, `versions`,
+`artifacts`, `steps` and `limitations`; every field requested by
+`case.json → output_contract` is materialised (and file-valued contract entries
+are copied to the requested name).
 `notes.md` is the talk script; `evidence_map.md` is the reviewer table;
 `versions/vNNN/snapshot.json` holds per-slide fingerprints and
 `diff_from_prev.json` the field-level change record.

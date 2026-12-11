@@ -382,6 +382,39 @@ def main():
                  "stdout": "", "stderr": "skipped: deck.pptx missing"}
     steps.append(audit)
     audit_obj = dk.jload(work / "audit.json", {}) or {}
+    # dedicated inheritance + font evidence files (reviewable on their own)
+    inheritance = audit_obj.get("inheritance") or {}
+    dk.jdump(out / "inheritance.json", inheritance)
+    render_now = dk.jload(work / "render_report.json", {}) or {}
+    font_report = {
+        "case_id": case_id,
+        "gates": {k: (audit_obj.get("gates", {}) or {}).get(k)
+                  for k in ("theme_preserved", "font_substitution")},
+        "pptx_font_inventory": (render_now or {}).get("font_inventory", []),
+        "pdf_fonts": (render_now or {}).get("fonts", []),
+        "substitutions": (render_now or {}).get("font_substitutions")
+                         or (render_now or {}).get("substitutions", []),
+        "per_slide": [{"slide": rec.get("slide"), "fonts": rec.get("fonts"),
+                       "replacement_chars": rec.get("replacement_chars")}
+                      for rec in (render_now or {}).get("per_slide", []) or []],
+        "note": "The PPTX keeps the template/theme fonts. The PDF font list is "
+                "read back and every substitution is listed here; text loss / "
+                "replacement glyphs fail the font_substitution gate.",
+    }
+    dk.jdump(out / "font_report.json", font_report)
+    overflow_report = {
+        "case_id": case_id,
+        "gate": (audit_obj.get("gates", {}) or {}).get("overflow_render"),
+        "per_slide": [{"slide": rec.get("slide"),
+                       "shape_boxes_checked": len(rec.get("text_bbox_checks") or []),
+                       "bbox_overflows": rec.get("bbox_overflows", []),
+                       "pictures": rec.get("pictures", [])}
+                      for rec in (render_now or {}).get("per_slide", []) or []],
+        "note": "Per-shape text bboxes from the exported PDF compared with the "
+                "saved PPTX shape rectangles; picture aspect ratios compared with "
+                "intrinsic pixels.",
+    }
+    dk.jdump(out / "overflow_report.json", overflow_report)
 
     # 8. evidence map
     if not (work / "slide_manifest.json").exists():
@@ -398,7 +431,8 @@ def main():
     for name in ("evidence_map.json", "evidence_map.md", "audit.json", "audit.md",
                  "build_log.json", "slide_manifest.json", "render_report.json",
                  "source_index.json", "source_text.md", "template_profile.json",
-                 "template_profile.md", "inputs.json"):
+                 "template_profile.md", "inputs.json", "inheritance.json",
+                 "font_report.json", "overflow_report.json"):
         srcf = work / name
         if srcf.exists():
             (out / name).write_bytes(srcf.read_bytes())
@@ -461,6 +495,9 @@ def main():
                     "audit_json": str(out / "audit.json"),
                     "build_log": str(out / "build_log.json"),
                     "render_report": str(out / "render_report.json"),
+                    "inheritance": str(out / "inheritance.json"),
+                    "font_report": str(out / "font_report.json"),
+                    "overflow_report": str(out / "overflow_report.json"),
                     "source_index": str(out / "source_index.json"),
                     "template_profile": str(out / "template_profile.json"),
                     "result_json": str(out / "result.json")},
@@ -472,6 +509,19 @@ def main():
                    "renderer": render.get("renderer"),
                    "render_pages": render.get("page_count"),
                    "font_substitutions": render.get("substitutions", []),
+                   "font_inventory": render.get("font_inventory", []),
+                   "font_substitution_gate": gates.get("font_substitution"),
+                   "master_layout_chain_gate": gates.get("master_layout_chain"),
+                   "overflow_render_gate": gates.get("overflow_render"),
+                   "inheritance": {"slides": inheritance.get("slides", []),
+                                   "extra_layout_parts": inheritance.get("extra_layout_parts"),
+                                   "missing_layout_parts": inheritance.get("missing_layout_parts"),
+                                   "template": inheritance.get("template"),
+                                   "output": inheritance.get("output")},
+                   "bbox_overflows": [
+                       {"slide": rec.get("slide"), "overflows": rec.get("bbox_overflows")}
+                       for rec in (render or {}).get("per_slide", []) or []
+                       if rec.get("bbox_overflows")],
                    "per_slide": (audit_obj.get("slide_quality") or {}).get("per_slide", []),
                    "slide_quality_summary":
                        (audit_obj.get("slide_quality") or {}).get("summary", {})},
@@ -489,6 +539,12 @@ def main():
                     "build_decisions": build_log.get("decisions", []),
                     "removed_template_slides": build_log.get("removed_template_slides"),
                     "theme_unchanged": build_log.get("theme_unchanged")},
+        "deviations": [
+            {"slide": f.get("slide"), "area": f.get("area"),
+             "severity": f.get("severity"), "message": f.get("message"),
+             "evidence": f.get("evidence")}
+            for f in audit_obj.get("findings", [])
+            if f.get("severity") in ("error", "warn")],
         "artifacts": artifacts,
         "steps": [{"script": s.get("script"), "returncode": s.get("returncode"),
                    "stderr_tail": (s.get("stderr") or "")[-800:]} for s in steps],
