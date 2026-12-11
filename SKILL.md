@@ -8,8 +8,9 @@ description: Build or edit an editable academic PowerPoint from a paper/report a
 Turn **research materials + a real PowerPoint template (or starting deck)** into a
 deck a researcher can open, edit, present and defend line by line.
 
-The Skill is built around four editorial non-negotiables, each backed by a
-deterministic gate that runs on the actual saved PPTX:
+The Skill is built around six non-negotiables, each backed by a
+deterministic gate that runs on the actual saved PPTX (the first four are
+editorial, the last two are template/export integrity):
 
 1. **One claim per page** — the title is a falsifiable sentence, not `Results` or
    `Figure 3`. (`claim_per_slide`)
