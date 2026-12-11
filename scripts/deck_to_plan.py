@@ -156,6 +156,7 @@ def main():
                                        "replace it with the real narration"})
         ev = [{"ref": f"starting deck slide {idx}"}]
         s = {"role": role, "title": title, "notes": notes, "evidence": ev,
+             "source_slide": idx,
              "takeaway": bullets[0]["text"] if bullets else title,
              "bullets": bullets if role not in ("two_col",) else [],
              "subtitle": subtitle}

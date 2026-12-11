@@ -341,11 +341,14 @@ def main():
             plan_path = resolved_plan
 
     # 5. build
-    build = call("build_deck.py",
-                 ["--template", template, "--plan", plan_path,
+    starter_mode = bool(starting and Path(starting).resolve() == Path(template).resolve())
+    build_args = ["--template", template, "--plan", plan_path,
                   "--output", out / "deck.pptx", "--work", work,
                   "--manifest", work / "slide_manifest.json",
-                  "--log", work / "build_log.json"])
+                  "--log", work / "build_log.json"]
+    if starter_mode:
+        build_args += ["--starter", starting]
+    build = call("build_deck.py", build_args)
     steps.append(build)
     deck_exists = (out / "deck.pptx").exists()
 
@@ -504,7 +507,8 @@ def main():
             "this deck is not template-compliant")
     if not evidence.get("source_index_used"):
         result["limitations"].append("no source index: evidence locators unverified")
-    contract = (inputs.get("case_json") or {}).get("output_contract")
+    contract = ((inputs.get("case_json") or {}).get("output_contract")
+                or constraints.get("output_contract"))
     if contract is not None:
         result["output_contract_source"] = contract
         if isinstance(contract, dict):

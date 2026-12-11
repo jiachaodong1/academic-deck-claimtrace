@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import math
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ from pptx.util import Inches, Pt
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.dml.color import MSO_THEME_COLOR, RGBColor
+from pptx.oxml.ns import qn
 
 
 def _notes_text(s, index):
@@ -55,22 +57,29 @@ def _notes_text(s, index):
 
 class DeckBuilder:
     def __init__(self, template_path, plan, workdir, output_path,
-                 manifest_path=None, log_path=None):
+                 manifest_path=None, log_path=None, starter_path=None):
         self.template_path = str(template_path)
+        self.starter_path = str(starter_path) if starter_path else None
+        self.starter = bool(starter_path)
         self.plan = plan
         self.workdir = Path(workdir)
         self.output_path = str(output_path)
         self.manifest_path = manifest_path
         self.log_path = log_path
-        self.prs = dk.Presentation(self.template_path)
+        self.prs = dk.Presentation(self.starter_path if self.starter else self.template_path)
         self.slide_w = self.prs.slide_width / dk.EMU_IN
         self.slide_h = self.prs.slide_height / dk.EMU_IN
+        self.starter_slides = list(self.prs.slides) if self.starter else []
+        self.used_starter_slides = set()
+        self.slide_objects = []
         self.meas = dk.Measurer(self.workdir)
         self.log = {
-            "tool": "academic-ppt-template-adapter/build_deck.py",
+            "tool": "academic-deck-claimtrace/build_deck.py",
             "created_utc": dk.now_iso(),
             "template": {"path": self.template_path,
                          "sha256": dk.sha256_file(self.template_path),
+                         "starter_path": self.starter_path,
+                         "starter_mode": self.starter,
                          "slide_size_in": [round(self.slide_w, 3), round(self.slide_h, 3)],
                          "masters": len(self.prs.slide_masters),
                          "layouts": len([l for m in self.prs.slide_masters for l in m.slide_layouts])},
@@ -480,14 +489,54 @@ class DeckBuilder:
         return rec
 
     # -------------------------------------------------------------- slide roles
+    @staticmethod
+    def _drop_shape(shape):
+        try:
+            shape._element.getparent().remove(shape._element)
+            return True
+        except Exception:
+            return False
+
     def build_one(self, s, plan_index, title_override=None, bullets_override=None,
                   continuation=False):
         role = s.get("role", "bullets")
         slide_index = len(self.manifest["slides"]) + 1
         title = title_override if title_override is not None else s.get("title", "")
-        slide, layout_info, method, method_notes = self.make_slide(
-            role, s.get("layout_hint"), allow_picture_fallback=True,
-            title_text=title, slide_index=slide_index)
+        existing = None
+        src_idx = None
+        if self.starter and not continuation:
+            try:
+                src_idx = int(s.get("source_slide") or plan_index)
+            except (TypeError, ValueError):
+                src_idx = plan_index
+            if 1 <= src_idx <= len(self.starter_slides):
+                existing = self.starter_slides[src_idx - 1]
+                self.used_starter_slides.add(id(existing))
+        starter_existing = existing is not None
+        if starter_existing:
+            slide = existing
+            layout_info = dk.layout_info(slide.slide_layout)
+            layout_info["layout_obj"] = slide.slide_layout
+            method = "starter_existing_slide"
+            method_notes = [f"reused starting deck slide {src_idx}; decorative "
+                            "non-placeholder shapes preserved"]
+            # clear old content text so no stale bullets survive; decoration
+            # text boxes (non-placeholders) are kept
+            for ph in list(slide.placeholders):
+                if dk._is_meta(ph):
+                    continue
+                if ph.has_text_frame:
+                    ph.text_frame.clear()
+            # tables are rebuilt from the plan, remove the old ones
+            for sh in list(slide.shapes):
+                if getattr(sh, "has_table", False):
+                    self._drop_shape(sh)
+                    self.log["decisions"].append(
+                        {"slide": slide_index, "decision": "starter_table_replaced"})
+        else:
+            slide, layout_info, method, method_notes = self.make_slide(
+                role, s.get("layout_hint"), allow_picture_fallback=True,
+                title_text=title, slide_index=slide_index)
         self._page_number += 1
         layout = layout_info["layout_obj"]
         if role == "title":
@@ -500,6 +549,7 @@ class DeckBuilder:
             "layout": layout_info["name"], "layout_xml_type": layout_info["xml_type"],
             "layout_part": layout_info["part"],
             "layout_method": method, "layout_method_notes": method_notes,
+            "starter_edit": starter_existing,
             "layout_placeholders": [{"idx": p["idx"], "type": p["type"],
                                      "is_meta": p["is_meta"]} for p in layout_info["placeholders"]],
             "filled": {}, "figures": [], "table": None, "notes": "",
@@ -534,7 +584,8 @@ class DeckBuilder:
         elif role == "figure":
             reserve = 0.58 if takeaway else 0.0
             self.fill_figure_slide(slide, layout, s, record, slide_index,
-                                   reserve_bottom=reserve)
+                                   reserve_bottom=reserve,
+                                   starter_existing=starter_existing)
             if takeaway:
                 self.add_takeaway_box(slide, layout, takeaway, slide_index, record,
                                       reserve=0.58)
@@ -619,10 +670,11 @@ class DeckBuilder:
         self.manifest["slides_meta"].append({
             "slide_index": slide_index, "plan_index": plan_index, "role": role,
             "continued": continuation, "title": title})
+        self.slide_objects.append(slide)
         return remaining
 
     def fill_figure_slide(self, slide, layout, s, record, slide_index,
-                          reserve_bottom=0.0):
+                          reserve_bottom=0.0, starter_existing=False):
         fig = s.get("figure")
         images = s.get("images")
         pic_ph = dk.picture_placeholder(slide)
@@ -671,10 +723,58 @@ class DeckBuilder:
         if not path or not Path(path).exists():
             self.error(f"figure source missing or not found: {path!r}", slide_index)
             return
+        # In starter mode the figure is often already on the slide: reuse the
+        # existing picture when its bytes are unchanged instead of stacking a copy.
+        starter_pic = None
+        if starter_existing:
+            try:
+                plan_sha = dk.sha256_file(path)
+            except Exception:
+                plan_sha = None
+            pics = [sh for sh in slide.shapes if hasattr(sh, "image")]
+            for sh in pics:
+                try:
+                    if plan_sha and hashlib.sha256(sh.image.blob).hexdigest() == plan_sha:
+                        starter_pic = sh
+                        break
+                except Exception:
+                    continue
+            for sh in pics:
+                if sh is starter_pic:
+                    continue
+                try:
+                    area = (sh.width or 0) * (sh.height or 0)
+                    if area > 0.02 * (self.prs.slide_width * self.prs.slide_height):
+                        self._drop_shape(sh)
+                        self.log["decisions"].append(
+                            {"slide": slide_index,
+                             "decision": "starter_content_picture_replaced"})
+                except Exception:
+                    pass
         # Reserve caption space below the picture if a caption is supplied.
         cap_text = str(fig.get("caption") or "").strip()
         number = str(fig.get("number") or "Figure").strip()
-        if pic_ph is not None and not reserve_bottom:
+        if starter_pic is not None:
+            # old content placeholders are empty now; drop them so they cannot
+            # overlap the preserved picture or the conclusion band
+            for ph in list(bodies):
+                dk.remove_placeholder(ph)
+            caption_ph = None
+            try:
+                px = list(starter_pic.image.size)
+                w_in = (starter_pic.width or 0) / dk.EMU_IN
+                h_in = (starter_pic.height or 0) / dk.EMU_IN
+                dpi = (px[0] / w_in) if w_in else None
+                fig_rec = {"path": str(path), "original": str(path),
+                           "method": "starter_existing_picture", "px": px,
+                           "display_in": [round(w_in, 3), round(h_in, 3)],
+                           "effective_dpi": round(dpi, 1) if dpi else None,
+                           "aspect_ratio_native": round(px[0] / px[1], 4) if px[1] else None,
+                           "aspect_ratio_display": round(w_in / h_in, 4) if h_in else None,
+                           "rasterised": False}
+            except Exception:
+                fig_rec = {"path": str(path), "method": "starter_existing_picture"}
+        elif pic_ph is not None and not reserve_bottom:
             pic_box = dk.rect_to_in(pic_ph.left, pic_ph.top, pic_ph.width, pic_ph.height)
             fig_rec = self.place_picture(slide, pic_ph, path, slide_index)
         else:
@@ -822,8 +922,43 @@ class DeckBuilder:
                     method.append("added_page_number_textbox")
             rec["footer_method"] = method
 
+    def _remove_unused_starter_slides(self):
+        removed = 0
+        sldIdLst = self.prs.slides._sldIdLst
+        unused_ids = {id(s) for s in self.starter_slides
+                      if id(s) not in self.used_starter_slides}
+        for sldId in list(sldIdLst):
+            sid = int(sldId.get("id"))
+            target = next((s for s in self.starter_slides
+                           if int(s.slide_id) == sid), None)
+            if target is not None and id(target) in unused_ids:
+                rid = sldId.get(qn("r:id"))
+                try:
+                    self.prs.part.drop_rel(rid)
+                except Exception:
+                    pass
+                sldIdLst.remove(sldId)
+                removed += 1
+        return removed
+
+    def _reorder_built_slides(self):
+        sldIdLst = self.prs.slides._sldIdLst
+        by_id = {int(sldId.get("id")): sldId for sldId in list(sldIdLst)}
+        order = []
+        for s in self.slide_objects:
+            sid = int(s.slide_id)
+            if sid in by_id:
+                order.append(by_id[sid])
+        if len(order) != len(by_id):
+            return False
+        for sldId in list(sldIdLst):
+            sldIdLst.remove(sldId)
+        for sldId in order:
+            sldIdLst.append(sldId)
+        return True
+
     def run(self):
-        if len(self.prs.slides) > 0:
+        if not self.starter and len(self.prs.slides) > 0:
             removed = dk.remove_all_slides(self.prs)
             self.log["removed_template_slides"] = removed
             self.warn(f"template contained {removed} slide(s); removed them so the deck "
@@ -857,6 +992,10 @@ class DeckBuilder:
                                      (title_ov or s.get("title", "")) + suffix,
                                      remaining, True))
                     self.continuation_total += 1
+        if self.starter:
+            self.log["removed_unused_starter_slides"] = \
+                self._remove_unused_starter_slides()
+            self.log["starter_reordered"] = self._reorder_built_slides()
         self.add_footers()
         Path(self.output_path).parent.mkdir(parents=True, exist_ok=True)
         self.prs.save(self.output_path)
@@ -893,6 +1032,9 @@ def main():
     ap.add_argument("--work", default="work")
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--log", default=None)
+    ap.add_argument("--starter", default=None,
+                    help="edit this starting deck in place (preserve non-placeholder "
+                         "decoration), instead of building fresh slides")
     args = ap.parse_args()
     plan = dk.jload(args.plan)
     if plan is None:
@@ -909,7 +1051,7 @@ def main():
     log_path = args.log or str(Path(args.work) / "build_log.json")
     manifest_path = args.manifest or str(Path(args.work) / "slide_manifest.json")
     builder = DeckBuilder(args.template, plan, args.work, args.output,
-                          manifest_path, log_path)
+                          manifest_path, log_path, starter_path=args.starter)
     log, manifest = builder.run()
     print(f"built {log['output']['slide_count']} slides -> {args.output}")
     print(f"errors={len(log['errors'])} warnings={len(log['warnings'])}")

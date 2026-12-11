@@ -104,6 +104,9 @@ def extract_constraints(case_json, task_md):
     """
     case = case_json if isinstance(case_json, dict) else {}
     task = (task_md or {}).get("text", "") if isinstance(task_md, dict) else ""
+    case_task = _flat_get(case, ["task", "prompt", "instruction", "task_text"])
+    if isinstance(case_task, str) and case_task.strip():
+        task = (task + "\n" + case_task).strip()
     out = {"audience": None, "duration_min": None, "slide_count": None,
            "language": None, "output_contract": None, "sources": [],
            "notes": []}
