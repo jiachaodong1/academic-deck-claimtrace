@@ -53,14 +53,24 @@ def norm(text: str) -> str:
 
 
 def sentences(text: str):
+    """Sentence split that treats single line breaks as wraps, not boundaries.
+
+    PDF text is full of hard line breaks inside a sentence; splitting on them
+    produces fragments like "... AUROC 0.71 to 0.82 (p =". Paragraph breaks
+    (blank lines) and real sentence punctuation are used instead.
+    """
     out = []
-    for raw in SENT_SPLIT.split(text or ""):
-        s = norm(raw)
-        if not s:
+    for para in re.split(r"\n\s*\n", text or ""):
+        p = norm(para)
+        if not p:
             continue
-        if len(s) < 20:
-            continue
-        out.append(s)
+        for raw in SENT_SPLIT.split(p):
+            s = norm(raw)
+            if not s:
+                continue
+            if len(s) < 20:
+                continue
+            out.append(s)
     return out
 
 
@@ -89,6 +99,8 @@ def _heading_only(text: str, heading: str = "") -> bool:
     bare_h = re.sub(r"^\d+(?:\.\d+)*[.)、．]?\s*", "", h)
     if h and t in (h, bare_h):
         return True
+    if re.match(r"^\d+(?:\.\d+)+\s+\S", t) and len(t.split()) <= 8:
+        return True
     if re.match(r"^\d+(?:\.\d+)*[.)、．]?\s*(abstract|introduction|related work|"
                 r"background|methods?|methodology|results?|findings|discussion|"
                 r"limitations?|conclusions?|references|摘要|引言|前言|背景|方法|"
@@ -105,6 +117,34 @@ def _first_quote(section) -> str:
         if not _heading_only(sent, section.get("heading", "")):
             return trim(sent, 180)
     return trim(section.get("text", ""), 180)
+
+
+def _takeaway_pool(page_text: str, full_text: str, caption: str,
+                   number: str) -> list:
+    """Sentences that can serve as a figure/table conclusion, best first."""
+    cap_tokens = ql.content_tokens(caption)
+    num = re.sub(r"\D", "", str(number or ""))
+    scored = []
+    for idx, sent in enumerate(sentences((page_text or "") + "\n" + (full_text or ""))):
+        low = sent.strip().lower()
+        if _heading_only(sent):
+            continue
+        if re.match(r"^(figure|fig\.?|table|图|表)\s*[0-9]", low):
+            continue
+        if len(sent) < 25:
+            continue
+        if not (ql._has_claim_signal(sent) or ql.numbers_in(sent)):
+            continue
+        score = 0
+        if num and re.search(rf"(?:figure|fig\.?|图)\s*{re.escape(num)}\b", low):
+            score += 3
+        if len(cap_tokens & ql.content_tokens(sent)) >= 2:
+            score += 1
+        if ql.numbers_in(sent):
+            score += 1
+        scored.append((-score, idx, sent))
+    scored.sort()
+    return [x[2] for x in scored]
 
 
 def ev_ref(primary, quote: str, default_page, heading: str = "") -> str:
@@ -415,6 +455,7 @@ def build_plan(case_json, source_index, case_id, max_slides):
 
     slides = []
     used_claims = set()
+    used_takeaways = set()
     subtitle = " · ".join(x for x in (norm(authors), norm(venue)) if x)
     first = sections[0] if sections else {"page": 1, "heading": "", "text": ""}
     slides.append({
@@ -454,6 +495,24 @@ def build_plan(case_json, source_index, case_id, max_slides):
                     fig_claim = alt
                     break
         used_claims.add(norm_key(fig_claim))
+        if (not fig_take or _heading_only(fig_take)
+                or norm_key(fig_take) in used_takeaways
+                or norm_key(fig_take) in used_claims
+                or norm_key(fig_take) == norm_key(fig_claim)
+                or len(fig_take) < 25):
+            cap_key = norm_key(cap_body)
+            pool = [x for x in _takeaway_pool(page_text,
+                                              primary.get("full_text") or "",
+                                              cap, num)
+                    if norm_key(x) not in used_takeaways
+                    and norm_key(x) not in used_claims
+                    and norm_key(x) != norm_key(fig_claim)
+                    and not (cap_key and norm_key(x).startswith(cap_key[:40]))]
+            if pool:
+                fig_take = trim(pool[0], 180)
+            elif not fig_take or _heading_only(fig_take):
+                fig_take = trim(cap_body, 180)
+        used_takeaways.add(norm_key(fig_take))
         fig_slides.append({
             "role": "figure",
             "title": fig_claim,
